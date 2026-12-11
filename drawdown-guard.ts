@@ -27,7 +27,11 @@ export class Guard {
   readonly trippedMints = new Set<Pubkey>();
   private readonly boughtLamports = new Map<Pubkey, bigint>();
 
-  constructor(private readonly p: GuardParams) {}
+  private readonly p: GuardParams;
+
+  constructor(p: GuardParams) {
+    this.p = p;
+  }
 
   mark(state: BotState): void {
     let equity = state.cash;

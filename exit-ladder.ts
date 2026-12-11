@@ -21,6 +21,18 @@ export interface ExitParams {
   staleSlots: number; // exit when no trade for this many slots
   flowExitSol: number; // exit when short-window net flow is below -this and gain is thin
   flowThinGain: number;
+  deadSlots: number; // exit when held this long without reaching deadGain (frees the slot)
+  deadGain: number;
+  velocityDrop: number; // exit when price fell this far within velocityWindow slots
+  velocityWindow: number;
+}
+
+export interface Tranche {
+  tokens: bigint;
+  entryPrice: number; // marginal curve price when the buy filled
+  peakPrice: number;
+  tpDone: boolean;
+  slot: number;
 }
 
 export interface PositionBook {
@@ -33,6 +45,7 @@ export interface PositionBook {
   committed: bigint; // lamports sent in buys (filled or not)
   adds: number;
   probe: boolean;
+  tranches: Tranche[];
 }
 
 const BPS_DEN = 10_000n;
@@ -74,35 +87,71 @@ export interface ExitContext {
   slotsSinceTrade: number;
   devSold: boolean;
   shortNetSol: number;
+  velocity: number; // price change over the velocity window (fraction, negative = falling)
 }
 
-/** Decide this batch's exit for one position and advance its ladder bookkeeping. */
+/** Position-level exits: the whole holding leaves at once. Tranche exits run separately. */
 export function decideExit(book: PositionBook, p: ExitParams, ctx: ExitContext): ExitDecision {
   if (ctx.ratio > book.peakRatio) book.peakRatio = ctx.ratio;
   if (book.probe) return { kind: 'sell-all', why: 'probe round trip' };
   if (ctx.devSold) return { kind: 'sell-all', why: 'creator sold' };
-  if (ctx.ratio <= 1 - p.hardStopLoss) return { kind: 'sell-all', why: 'hard stop' };
   if (ctx.slotsSinceTrade >= p.staleSlots) return { kind: 'sell-all', why: 'stale curve' };
-
   const nearGraduation = ctx.realQuoteSol >= p.gradRealQuoteSol;
-  if (book.tpStage === 0 && ctx.gain >= p.tp1Gain) {
-    book.tpStage = 1;
-    return { kind: 'sell-part', share: p.tp1Share, why: 'take-profit 1' };
-  }
-  if (book.tpStage === 1 && ctx.gain >= p.tp2Gain) {
-    book.tpStage = 2;
-    return { kind: 'sell-part', share: p.tp2Share, why: 'take-profit 2' };
-  }
-
-  if (book.peakRatio >= 1 + p.trailArmGain) {
-    const drop = nearGraduation ? p.gradTrailDrop : p.trailDrop;
-    if (ctx.ratio <= book.peakRatio * (1 - drop)) return { kind: 'sell-all', why: 'trailing stop' };
+  if (ctx.velocity <= -p.velocityDrop && ctx.gain < p.flowThinGain) {
+    return { kind: 'sell-all', why: 'falling fast' };
   }
   if (ctx.shortNetSol < -p.flowExitSol && ctx.gain < p.flowThinGain) {
     return { kind: 'sell-all', why: 'flow turned' };
+  }
+  if (!nearGraduation && ctx.heldSlots >= p.deadSlots && ctx.gain < p.deadGain) {
+    return { kind: 'sell-all', why: 'dead money' };
   }
   if (!nearGraduation && ctx.heldSlots >= p.maxHoldSlots && ctx.gain < p.trailArmGain) {
     return { kind: 'sell-all', why: 'time stop' };
   }
   return { kind: 'hold' };
+}
+
+export interface TrancheExit {
+  tokens: bigint;
+  why: string;
+}
+
+/**
+ * Per-tranche exits. Each buy keeps its own stop and trail measured from its own fill price,
+ * so a pyramid add near a local top cannot drag the blended cost basis into the scout's stop
+ * and convert a winner into a loser. Prices are marginal curve prices; the stop and trail
+ * fractions sit a little inside the value-ratio equivalents to cover round-trip fees.
+ */
+export function decideTrancheExits(book: PositionBook, p: ExitParams, price: number, nearGraduation: boolean): TrancheExit[] {
+  const exits: TrancheExit[] = [];
+  if (price <= 0) return exits;
+  for (const tr of book.tranches) {
+    if (tr.tokens === 0n || tr.entryPrice <= 0) continue;
+    if (price > tr.peakPrice) tr.peakPrice = price;
+    const ratio = price / tr.entryPrice;
+    if (ratio <= 1 - p.hardStopLoss) {
+      exits.push({ tokens: tr.tokens, why: 'tranche stop' });
+      tr.tokens = 0n;
+      continue;
+    }
+    if (!tr.tpDone && ratio - 1 >= p.tp1Gain) {
+      const part = (tr.tokens * BigInt(Math.floor(p.tp1Share * 1000))) / 1000n;
+      if (part > 0n) {
+        exits.push({ tokens: part, why: 'tranche take-profit' });
+        tr.tokens -= part;
+        tr.tpDone = true;
+        continue;
+      }
+    }
+    const peakRatio = tr.peakPrice / tr.entryPrice;
+    if (peakRatio >= 1 + p.trailArmGain) {
+      const drop = nearGraduation ? p.gradTrailDrop : p.trailDrop;
+      if (price <= tr.peakPrice * (1 - drop)) {
+        exits.push({ tokens: tr.tokens, why: 'tranche trail' });
+        tr.tokens = 0n;
+      }
+    }
+  }
+  return exits;
 }

@@ -35,17 +35,52 @@ export interface EntryParams {
   momMinRise: number; // price now over price at window start, minus 1
   momMaxRise: number;
   momMinNetSol: number;
+  momMinRqSol: number; // established-strength door needs at least this real SOL reserve
+  momMaxAgeSlots: number; // ...on a curve no older than this (young, but already proven)
   momMinBuyers: number;
   momMinBuys: number;
-  momNearHigh: number; // price at least this share of the window high
+  momNearHigh: number; // price at least this share of the wide-window high
+  momHighWindow: number; // wide window for the near-high test
   momAccel: number; // newer-half net at least this multiple of older-half net (when older > 0)
+  // runner door: a young curve whose real reserve is climbing fast on broad buying
+  runWindow: number;
+  runMinNetSol: number;
+  runMinBuyers: number;
+  runMinBuys: number;
+  runNearHigh: number;
+  runHighWindow: number;
+  runMinRqGrowthSol: number; // real SOL gained over runWindow
+  runMaxAgeSlots: number;
 }
 
 export interface EntrySignal {
-  kind: 'dip' | 'momentum';
+  kind: 'dip' | 'momentum' | 'runner';
   price: number;
   realQuoteSol: number;
   score: number; // higher = stronger evidence; used to rank candidates inside one batch
+}
+
+/** Real SOL reserve of the last tick at or before targetSlot (0 when the tape starts later). */
+function realQuoteAt(book: CurveBook, targetSlot: number): number {
+  let rq = 0;
+  for (const t of book.ticks) {
+    if (t.slot > targetSlot) break;
+    rq = t.realQuote;
+  }
+  return rq;
+}
+
+function runnerSignal(book: CurveBook, nowSlot: number, price: number, realQuoteSol: number, p: EntryParams): EntrySignal | null {
+  if (nowSlot - book.createdSlot > p.runMaxAgeSlots) return null;
+  const flow = windowStats(book, nowSlot, p.runWindow);
+  if (flow.netSol < p.runMinNetSol || flow.buyers < p.runMinBuyers || flow.buys < p.runMinBuys) return null;
+  if (flow.topBuyerShare > p.maxBuyerShare) return null;
+  const wide = windowStats(book, nowSlot, p.runHighWindow);
+  if (wide.high <= 0 || price < wide.high * p.runNearHigh) return null;
+  const growth = realQuoteSol - realQuoteAt(book, nowSlot - p.runWindow);
+  if (growth < p.runMinRqGrowthSol) return null;
+  const score = flow.netSol + growth + flow.buyers * 0.25 + realQuoteSol * 0.01;
+  return { kind: 'runner', price, realQuoteSol, score };
 }
 
 export function entrySignal(book: CurveBook, nowSlot: number, price: number, realQuoteSol: number, p: EntryParams): EntrySignal | null {
@@ -57,6 +92,8 @@ export function entrySignal(book: CurveBook, nowSlot: number, price: number, rea
   if (realQuoteSol < p.minRealQuoteSol || realQuoteSol > p.maxRealQuoteSol) return null;
   if (price <= 0) return null;
 
+  const runner = runnerSignal(book, nowSlot, price, realQuoteSol, p);
+  if (runner !== null) return runner;
   const dip = dipSignal(book, nowSlot, price, realQuoteSol, p);
   if (dip !== null) return dip;
   return momentumSignal(book, nowSlot, price, realQuoteSol, p);
@@ -79,17 +116,20 @@ function dipSignal(book: CurveBook, nowSlot: number, price: number, realQuoteSol
 }
 
 function momentumSignal(book: CurveBook, nowSlot: number, price: number, realQuoteSol: number, p: EntryParams): EntrySignal | null {
-  const w = windowStats(book, nowSlot, p.momWindow);
-  if (w.trades < 5 || w.high <= 0) return null;
+  // Established-strength door: the curve already holds serious real SOL, price sits near its
+  // wider-window high, and short-window flow is broadly positive. Strength at this reserve
+  // level is what the dev window rewards; strength on a thin curve is mostly noise.
+  if (realQuoteSol < p.momMinRqSol) return null;
+  if (nowSlot - book.createdSlot > p.momMaxAgeSlots) return null;
+  const flow = windowStats(book, nowSlot, p.momWindow);
+  if (flow.trades < 4) return null;
+  if (flow.netSol < p.momMinNetSol || flow.buyers < p.momMinBuyers || flow.buys < p.momMinBuys) return null;
+  if (flow.topBuyerShare > p.maxBuyerShare) return null;
+  const wide = windowStats(book, nowSlot, p.momHighWindow);
+  if (wide.high <= 0 || price < wide.high * p.momNearHigh) return null;
   const startPrice = priceAt(book, nowSlot - p.momWindow);
-  if (startPrice <= 0) return null;
-  const rise = price / startPrice - 1;
-  if (rise < p.momMinRise || rise > p.momMaxRise) return null;
-  if (price < w.high * p.momNearHigh) return null;
-  if (w.netSol < p.momMinNetSol || w.buyers < p.momMinBuyers || w.buys < p.momMinBuys) return null;
-  if (w.topBuyerShare > p.maxBuyerShare) return null;
-  if (w.netOlderHalf > 0 && w.netNewerHalf < w.netOlderHalf * p.momAccel) return null;
-  if (w.netNewerHalf <= 0) return null;
-  const score = w.netSol + w.buyers * 0.2 + rise + realQuoteSol * 0.01;
+  const rise = startPrice > 0 ? price / startPrice - 1 : 0;
+  if (rise > p.momMaxRise) return null;
+  const score = flow.netSol + flow.buyers * 0.2 + realQuoteSol * 0.02;
   return { kind: 'momentum', price, realQuoteSol, score };
 }

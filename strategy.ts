@@ -12,10 +12,10 @@
 // maps fed by the batch stream, and elapsed time is read from the events' own block times.
 
 import type { Batch, Bot, BotState, OrderInput, Pubkey } from './vendor/makefun-bot.ts';
-import { Tape, windowStats } from './curve-tape.ts';
+import { Tape, priceAt, windowStats } from './curve-tape.ts';
 import { entrySignal, type EntryParams } from './dip-rebound-entries.ts';
 import { decideAdd, earnedCapLamports, clippedBuyLamports, type PyramidParams } from './earned-size-pyramid.ts';
-import { decideExit, valueRatio, type ExitParams, type PositionBook } from './exit-ladder.ts';
+import { decideExit, decideTrancheExits, valueRatio, type ExitParams, type PositionBook } from './exit-ladder.ts';
 import { Guard, type GuardParams } from './drawdown-guard.ts';
 
 export interface Params {
@@ -27,70 +27,87 @@ export interface Params {
   maxNewEntriesPerBatch: number;
   cooldownSlots: number;
   shortFlowWindow: number;
+  scoutSol: { runner: number; dip: number; momentum: number };
+  freshSlots: number; // entries only when the curve traded within this many slots
 }
 
 export const DEFAULT_PARAMS: Params = {
   entry: {
-    minAgeSlots: 15,
-    maxAgeSlots: 6000,
+    minAgeSlots: 5,
+    maxAgeSlots: 100000,
     minRealQuoteSol: 2.5,
-    maxRealQuoteSol: 72,
+    maxRealQuoteSol: 80,
     maxBuyerShare: 0.55,
-    maxEntriesPerCurve: 3,
+    maxEntriesPerCurve: 1,
     dipHighWindow: 1500,
-    dipMinDrop: 0.16,
-    dipMaxDrop: 0.55,
+    dipMinDrop: 0.25,
+    dipMaxDrop: 0.5,
     dipFlowWindow: 45,
     dipMinBuys: 3,
     dipMinBuyers: 3,
-    dipMinNetSol: 0.05,
-    dipBounceMin: 0.03,
-    dipBounceWindow: 60,
+    dipMinNetSol: 0.1,
+    dipBounceMin: 0.04,
+    dipBounceWindow: 45,
     momWindow: 70,
-    momMinRise: 0.1,
-    momMaxRise: 1.6,
-    momMinNetSol: 0.7,
-    momMinBuyers: 4,
+    momMinRise: 0,
+    momMaxRise: 2.5,
+    momMinNetSol: 0.5,
+    momMinRqSol: 30,
+    momMaxAgeSlots: 3000,
+    momMinBuyers: 6,
     momMinBuys: 4,
-    momNearHigh: 0.97,
-    momAccel: 0.8,
+    momNearHigh: 0.96,
+    momHighWindow: 300,
+    momAccel: 0,
+    runWindow: 40,
+    runMinNetSol: 0.5,
+    runMinBuyers: 4,
+    runMinBuys: 3,
+    runNearHigh: 0.96,
+    runHighWindow: 300,
+    runMinRqGrowthSol: 1.0,
+    runMaxAgeSlots: 1500,
   },
   pyramid: {
-    probeSol: 0.14,
+    probeSol: 0.25,
     minBuySol: 0.011,
-    addSol: 0.16,
-    addStepUp: 0.05,
-    addMinGain: 0.06,
-    addMinNetSol: 0.1,
-    reloadDrop: 0.14,
-    reloadMinGain: -0.04,
-    reloadMinNetSol: 0.15,
-    reloadSol: 0.1,
-    baseCapSol: 0.45,
-    capPerProfitSol: 2.0,
-    hardCapSol: 1.6,
-    maxAdds: 6,
-    addCooldownSlots: 8,
+    addSol: 0.3,
+    addStepUp: 0.08,
+    addMinGain: 0.12,
+    addMinNetSol: 0.05,
+    reloadDrop: 0.15,
+    reloadMinGain: 0.05,
+    reloadMinNetSol: 0.25,
+    reloadSol: 0.2,
+    baseCapSol: 0.6,
+    capPerProfitSol: 3.0,
+    hardCapSol: 3.0,
+    maxAdds: 0,
+    addCooldownSlots: 12,
   },
   exit: {
-    tp1Gain: 0.28,
-    tp1Share: 0.4,
-    tp2Gain: 0.7,
-    tp2Share: 0.45,
-    trailArmGain: 0.16,
-    trailDrop: 0.13,
-    gradTrailDrop: 0.22,
-    gradRealQuoteSol: 58,
-    hardStopLoss: 0.13,
-    maxHoldSlots: 1800,
-    staleSlots: 300,
-    flowExitSol: 0.6,
-    flowThinGain: 0.08,
+    tp1Gain: 99,
+    tp1Share: 0.3,
+    tp2Gain: 2.0,
+    tp2Share: 0.35,
+    trailArmGain: 0.6,
+    trailDrop: 0.32,
+    gradTrailDrop: 0.38,
+    gradRealQuoteSol: 55,
+    hardStopLoss: 0.11,
+    maxHoldSlots: 20000,
+    staleSlots: 600,
+    flowExitSol: 0.5,
+    flowThinGain: 0.05,
+    deadSlots: 150,
+    deadGain: 0.05,
+    velocityDrop: 9,
+    velocityWindow: 8,
   },
   guard: {
-    halfSizeDrawdown: 0.18,
-    haltDrawdown: 0.3,
-    maxExposureSol: 4.5,
+    halfSizeDrawdown: 0.25,
+    haltDrawdown: 0.38,
+    maxExposureSol: 6.5,
     probeSol: 0.03,
     probeMinRealQuoteSol: 8,
     paceWindowSecs: 21600,
@@ -98,8 +115,10 @@ export const DEFAULT_PARAMS: Params = {
   },
   buySlippageBps: 2500,
   maxNewEntriesPerBatch: 2,
-  cooldownSlots: 250,
+  cooldownSlots: 300,
   shortFlowWindow: 45,
+  scoutSol: { runner: 0.08, dip: 0.15, momentum: 0.4 },
+  freshSlots: 0,
 };
 
 const SOL = 1e9;
@@ -159,7 +178,20 @@ export function createStrategy(params: Params): Bot {
         if (fill.side === 'buy') {
           guard.noteBuyFill(fill.mint, BigInt(fill.quote_lamports));
           const book = books.get(fill.mint);
-          if (book !== undefined && book.entrySlot < 0) book.entrySlot = fill.slot;
+          if (book !== undefined) {
+            if (book.entrySlot < 0) book.entrySlot = fill.slot;
+            // Tranche entry price: the tape price at the fill slot, not the current reserves
+            // (which already include our own buy's impact and later trades).
+            const curveBook = tape.book(fill.mint);
+            let px = book.lastBuyPrice;
+            if (curveBook !== undefined) {
+              for (const t of curveBook.ticks) {
+                if (t.slot > fill.slot) break;
+                px = t.price;
+              }
+            }
+            book.tranches.push({ tokens: BigInt(fill.token_amount), entryPrice: px, peakPrice: px, tpDone: false, slot: fill.slot });
+          }
         }
       }
       settleBooks(state, now);
@@ -181,6 +213,8 @@ export function createStrategy(params: Params): Bot {
         const curveBook = tape.book(mint);
         const ratio = valueRatio(state, mint);
         const short = curveBook !== undefined ? windowStats(curveBook, now, params.shortFlowWindow) : null;
+        const pxNow = priceOf(state, mint);
+        const pxThen = curveBook !== undefined ? priceAt(curveBook, now - params.exit.velocityWindow) : 0;
         const decision = decideExit(book, params.exit, {
           ratio,
           gain: ratio - 1,
@@ -189,12 +223,17 @@ export function createStrategy(params: Params): Bot {
           slotsSinceTrade: curveBook !== undefined ? now - curveBook.lastTradeSlot : 0,
           devSold: curveBook?.devSold ?? false,
           shortNetSol: short?.netSol ?? 0,
+          velocity: pxThen > 0 ? pxNow / pxThen - 1 : 0,
         });
         if (decision.kind === 'sell-all') {
           push({ side: 'sell', mint, token_amount: holding.token_amount, max_slippage_bps: 10000 });
-        } else if (decision.kind === 'sell-part') {
-          const part = (holding.token_amount * BigInt(Math.floor(decision.share * 1000))) / 1000n;
-          if (part > 0n) push({ side: 'sell', mint, token_amount: part, max_slippage_bps: 10000 });
+        } else {
+          const nearGraduation = realQuoteSol(state, mint) >= params.exit.gradRealQuoteSol;
+          const trancheExits = decideTrancheExits(book, params.exit, priceOf(state, mint), nearGraduation);
+          let sellTokens = 0n;
+          for (const te of trancheExits) sellTokens += te.tokens;
+          if (sellTokens > holding.token_amount) sellTokens = holding.token_amount;
+          if (sellTokens > 0n) push({ side: 'sell', mint, token_amount: sellTokens, max_slippage_bps: 10000 });
         }
       }
 
@@ -235,13 +274,13 @@ export function createStrategy(params: Params): Bot {
 
       // ---- fresh entries, best evidence first
       if (scale > 0 && guard.exposureSol(state) < params.guard.maxExposureSol) {
-        const candidates: { mint: Pubkey; score: number; price: number }[] = [];
+        const candidates: { mint: Pubkey; score: number; price: number; kind: 'runner' | 'dip' | 'momentum' }[] = [];
         for (const curveBook of tape.books.values()) {
           if (books.has(curveBook.mint) || state.positions.has(curveBook.mint)) continue;
-          if (now - curveBook.lastTradeSlot > 25) continue;
+          if (now - curveBook.lastTradeSlot > params.freshSlots) continue;
           const price = priceOf(state, curveBook.mint);
           const signal = entrySignal(curveBook, now, price, realQuoteSol(state, curveBook.mint), params.entry);
-          if (signal !== null) candidates.push({ mint: curveBook.mint, score: signal.score, price });
+          if (signal !== null) candidates.push({ mint: curveBook.mint, score: signal.score, price, kind: signal.kind });
         }
         candidates.sort((a, b) => b.score - a.score);
         let opened = 0;
@@ -249,7 +288,7 @@ export function createStrategy(params: Params): Bot {
           if (opened >= params.maxNewEntriesPerBatch) break;
           if (state.committedPositionCount() >= state.hello.caps.max_open_positions) break;
           const cap = earnedCapLamports(params.pyramid, 0);
-          const size = clippedBuyLamports(params.pyramid.probeSol * scale, state.maxBuyLamports(cand.mint), 0n, cap, params.pyramid.minBuySol);
+          const size = clippedBuyLamports(params.scoutSol[cand.kind] * scale, state.maxBuyLamports(cand.mint), 0n, cap, params.pyramid.minBuySol);
           if (size === 0n) continue;
           if (state.freeCashLamports() < size + state.txFeeLamports() * 2n) continue;
           if (!push({ side: 'buy', mint: cand.mint, quote_lamports: size, max_slippage_bps: params.buySlippageBps })) break;
@@ -265,6 +304,7 @@ export function createStrategy(params: Params): Bot {
             committed: size,
             adds: 0,
             probe: false,
+            tranches: [], // one tranche per filled buy, stamped in the fill handler
           });
           opened++;
         }
@@ -299,6 +339,7 @@ export function createStrategy(params: Params): Bot {
                 committed: size,
                 adds: 0,
                 probe: true,
+                tranches: [], // probes sell whole on the next batch; tranches stay unused
               });
             }
           }

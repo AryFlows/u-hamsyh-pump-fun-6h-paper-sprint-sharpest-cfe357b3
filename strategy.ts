@@ -29,6 +29,9 @@ export interface Params {
   shortFlowWindow: number;
   scoutSol: { runner: number; dip: number; momentum: number };
   freshSlots: number; // entries only when the curve traded within this many slots
+  scoutScalePerBuyer: number; // scout size grows with signal breadth beyond the minimum
+  scoutScalePerNet: number; // ...and with net inflow behind the signal
+  scoutScaleMax: number;
 }
 
 export const DEFAULT_PARAMS: Params = {
@@ -37,7 +40,7 @@ export const DEFAULT_PARAMS: Params = {
     maxAgeSlots: 100000,
     minRealQuoteSol: 2.5,
     maxRealQuoteSol: 80,
-    maxBuyerShare: 0.55,
+    maxBuyerShare: 0.4,
     maxEntriesPerCurve: 1,
     dipHighWindow: 1500,
     dipMinDrop: 0.25,
@@ -46,27 +49,30 @@ export const DEFAULT_PARAMS: Params = {
     dipMinBuys: 3,
     dipMinBuyers: 3,
     dipMinNetSol: 0.1,
+    dipMinRqSol: 20,
     dipBounceMin: 0.04,
     dipBounceWindow: 45,
-    momWindow: 70,
+    momWindow: 110,
     momMinRise: 0,
     momMaxRise: 2.5,
-    momMinNetSol: 0.5,
-    momMinRqSol: 30,
+    momMinNetSol: 0.3,
+    momMinRqSol: 25,
     momMaxAgeSlots: 3000,
-    momMinBuyers: 6,
+    momMinBuyers: 8,
     momMinBuys: 4,
-    momNearHigh: 0.96,
+    momNearHigh: 0.94,
     momHighWindow: 300,
     momAccel: 0,
     runWindow: 40,
-    runMinNetSol: 0.5,
-    runMinBuyers: 4,
+    runMinNetSol: 0.8,
+    runMinBuyers: 6,
     runMinBuys: 3,
     runNearHigh: 0.96,
     runHighWindow: 300,
     runMinRqGrowthSol: 1.0,
-    runMaxAgeSlots: 1500,
+    // Runner door disabled (max age 0): young-curve entries systematically lose under the
+    // 2-slot fill latency on the dev window; the strength and dip doors carry the book.
+    runMaxAgeSlots: 0,
   },
   pyramid: {
     probeSol: 0.25,
@@ -91,10 +97,10 @@ export const DEFAULT_PARAMS: Params = {
     tp2Gain: 2.0,
     tp2Share: 0.35,
     trailArmGain: 0.6,
-    trailDrop: 0.32,
-    gradTrailDrop: 0.38,
+    trailDrop: 0.42,
+    gradTrailDrop: 0.45,
     gradRealQuoteSol: 55,
-    hardStopLoss: 0.11,
+    hardStopLoss: 0.09,
     maxHoldSlots: 20000,
     staleSlots: 600,
     flowExitSol: 0.5,
@@ -117,8 +123,13 @@ export const DEFAULT_PARAMS: Params = {
   maxNewEntriesPerBatch: 2,
   cooldownSlots: 300,
   shortFlowWindow: 45,
-  scoutSol: { runner: 0.08, dip: 0.15, momentum: 0.4 },
+  scoutSol: { runner: 0.08, dip: 0.15, momentum: 0.25 },
   freshSlots: 0,
+  // Scout scaling stays off: the 1%-of-reserve cap already binds size on strong curves, and
+  // scaling toward it on weaker signals only enlarged losers on the dev window.
+  scoutScalePerBuyer: 0,
+  scoutScalePerNet: 0,
+  scoutScaleMax: 1,
 };
 
 const SOL = 1e9;
@@ -274,13 +285,13 @@ export function createStrategy(params: Params): Bot {
 
       // ---- fresh entries, best evidence first
       if (scale > 0 && guard.exposureSol(state) < params.guard.maxExposureSol) {
-        const candidates: { mint: Pubkey; score: number; price: number; kind: 'runner' | 'dip' | 'momentum' }[] = [];
+        const candidates: { mint: Pubkey; score: number; price: number; kind: 'runner' | 'dip' | 'momentum'; buyers: number; netSol: number }[] = [];
         for (const curveBook of tape.books.values()) {
           if (books.has(curveBook.mint) || state.positions.has(curveBook.mint)) continue;
           if (now - curveBook.lastTradeSlot > params.freshSlots) continue;
           const price = priceOf(state, curveBook.mint);
           const signal = entrySignal(curveBook, now, price, realQuoteSol(state, curveBook.mint), params.entry);
-          if (signal !== null) candidates.push({ mint: curveBook.mint, score: signal.score, price, kind: signal.kind });
+          if (signal !== null) candidates.push({ mint: curveBook.mint, score: signal.score, price, kind: signal.kind, buyers: signal.buyers, netSol: signal.netSol });
         }
         candidates.sort((a, b) => b.score - a.score);
         let opened = 0;
@@ -288,7 +299,8 @@ export function createStrategy(params: Params): Bot {
           if (opened >= params.maxNewEntriesPerBatch) break;
           if (state.committedPositionCount() >= state.hello.caps.max_open_positions) break;
           const cap = earnedCapLamports(params.pyramid, 0);
-          const size = clippedBuyLamports(params.scoutSol[cand.kind] * scale, state.maxBuyLamports(cand.mint), 0n, cap, params.pyramid.minBuySol);
+          const strength = Math.min(params.scoutScaleMax, 1 + Math.max(0, cand.buyers - 6) * params.scoutScalePerBuyer + Math.max(0, cand.netSol) * params.scoutScalePerNet);
+          const size = clippedBuyLamports(params.scoutSol[cand.kind] * strength * scale, state.maxBuyLamports(cand.mint), 0n, cap, params.pyramid.minBuySol);
           if (size === 0n) continue;
           if (state.freeCashLamports() < size + state.txFeeLamports() * 2n) continue;
           if (!push({ side: 'buy', mint: cand.mint, quote_lamports: size, max_slippage_bps: params.buySlippageBps })) break;

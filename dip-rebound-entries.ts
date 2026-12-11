@@ -28,6 +28,7 @@ export interface EntryParams {
   dipMinBuys: number;
   dipMinBuyers: number;
   dipMinNetSol: number;
+  dipMinRqSol: number; // dip-rebound only on curves already holding this much real SOL
   dipBounceMin: number; // price at least this far above the recent low (reload confirmed)
   dipBounceWindow: number;
   // momentum door
@@ -58,6 +59,8 @@ export interface EntrySignal {
   price: number;
   realQuoteSol: number;
   score: number; // higher = stronger evidence; used to rank candidates inside one batch
+  buyers: number; // distinct buyers behind the signal (drives scout sizing)
+  netSol: number; // net SOL inflow behind the signal (drives scout sizing)
 }
 
 /** Real SOL reserve of the last tick at or before targetSlot (0 when the tape starts later). */
@@ -80,7 +83,7 @@ function runnerSignal(book: CurveBook, nowSlot: number, price: number, realQuote
   const growth = realQuoteSol - realQuoteAt(book, nowSlot - p.runWindow);
   if (growth < p.runMinRqGrowthSol) return null;
   const score = flow.netSol + growth + flow.buyers * 0.25 + realQuoteSol * 0.01;
-  return { kind: 'runner', price, realQuoteSol, score };
+  return { kind: 'runner', price, realQuoteSol, score, buyers: flow.buyers, netSol: flow.netSol };
 }
 
 export function entrySignal(book: CurveBook, nowSlot: number, price: number, realQuoteSol: number, p: EntryParams): EntrySignal | null {
@@ -100,6 +103,7 @@ export function entrySignal(book: CurveBook, nowSlot: number, price: number, rea
 }
 
 function dipSignal(book: CurveBook, nowSlot: number, price: number, realQuoteSol: number, p: EntryParams): EntrySignal | null {
+  if (realQuoteSol < p.dipMinRqSol) return null;
   const wide = windowStats(book, nowSlot, p.dipHighWindow);
   if (wide.high <= 0 || wide.trades < 6) return null;
   const drop = 1 - price / wide.high;
@@ -112,7 +116,7 @@ function dipSignal(book: CurveBook, nowSlot: number, price: number, realQuoteSol
   const low = recentLow(book, nowSlot, p.dipBounceWindow);
   if (low <= 0 || price < low * (1 + p.dipBounceMin)) return null;
   const score = flow.netSol + flow.buyers * 0.2 + (drop - p.dipMinDrop) * 2 + realQuoteSol * 0.01;
-  return { kind: 'dip', price, realQuoteSol, score };
+  return { kind: 'dip', price, realQuoteSol, score, buyers: flow.buyers, netSol: flow.netSol };
 }
 
 function momentumSignal(book: CurveBook, nowSlot: number, price: number, realQuoteSol: number, p: EntryParams): EntrySignal | null {
@@ -131,5 +135,5 @@ function momentumSignal(book: CurveBook, nowSlot: number, price: number, realQuo
   const rise = startPrice > 0 ? price / startPrice - 1 : 0;
   if (rise > p.momMaxRise) return null;
   const score = flow.netSol + flow.buyers * 0.2 + realQuoteSol * 0.02;
-  return { kind: 'momentum', price, realQuoteSol, score };
+  return { kind: 'momentum', price, realQuoteSol, score, buyers: flow.buyers, netSol: flow.netSol };
 }
